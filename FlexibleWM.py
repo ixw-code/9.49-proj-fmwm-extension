@@ -28,6 +28,29 @@ class FlexibleWM:
     self.specF['clock'] = spec.get('clock',0.1) # Integration with time-step in msec
     self.specF['simtime'] = spec.get('simtime',1.1) # Simulation time in sec
     self.specF['RecSynapseTau'] = spec.get('RecSynapseTau',0.010) # Synaptic time constant
+    # Synaptic model: 'original' preserves the published implementation.
+    # 'dual' adds fast and slow exponential excitation; 'gating' adds a
+    # Wang-inspired rise process and saturating receptor activation.
+    self.specF['synapse_mode'] = spec.get('synapse_mode', 'original')
+    if self.specF['synapse_mode'] not in ('original', 'dual', 'gating'):
+      raise ValueError("synapse_mode must be 'original', 'dual', or 'gating'")
+    self.specF['slow_fraction'] = float(spec.get('slow_fraction', 0.5))
+    self.specF['exc_gain'] = float(spec.get('exc_gain', 1.0))  # scales positive recurrent input only
+    if self.specF['exc_gain'] <= 0:
+      raise ValueError('exc_gain must be positive')
+    if not (0 <= self.specF['slow_fraction'] <= 1):
+      raise ValueError('slow_fraction must be between 0 and 1')
+    self.specF['tau_fast'] = float(spec.get('tau_fast', 0.002))  # seconds; AMPA-like
+    self.specF['tau_slow'] = float(spec.get('tau_slow', 0.080))  # seconds; NMDA-like
+    self.specF['tau_rise_fast'] = float(spec.get('tau_rise_fast', 0.0005))
+    self.specF['tau_rise_slow'] = float(spec.get('tau_rise_slow', 0.002))
+    self.specF['gating_alpha'] = float(spec.get('gating_alpha', 1000.0))  # 1/s
+    self.specF['gating_max'] = float(spec.get('gating_max', 25.0)) # dimensionless effective activation ceiling per component
+    self.specF['seed'] = spec.get('seed', None)  # set integer to reproduce weights, inputs, and spikes
+    self.specF['record_population_rates'] = spec.get('record_population_rates', True)
+    for key in ('tau_fast', 'tau_slow', 'tau_rise_fast', 'tau_rise_slow', 'gating_alpha', 'gating_max'):
+      if self.specF[key] <= 0:
+        raise ValueError(key + ' must be positive')
     self.specF['window_save_data'] = spec.get('window_save_data',0.1)   # the time step for saving data like rates, it will also be the by default timestep for saving spikes
     if self.specF['window_save_data']!=0.1 or self.specF['simtime']!=1.1 :
       print(" ----------- WARNING : Make sure simtime divided by window_save_data is an integer ----------- ")
@@ -166,7 +189,6 @@ class FlexibleWM:
 
   def initialize_weights(self) :
     print("Initializing the weights of the network that will be used for all trials \n ")
-    numpy.random.seed()
     if self.specF['same_network_to_use'] :
       weight_data = numpy.load(self.specF['path_for_same_network'])
       Intermed_matrix_rn_rn2 = weight_data['Intermed_matrix_rn_rn2']
@@ -234,12 +256,15 @@ class FlexibleWM:
       if self.specF['create_a_specific_network']  :
         numpy.savez_compressed(self.specF['path_for_same_network'], Intermed_matrix_rn_rn2=Intermed_matrix_rn_rn2, Intermed_matrix_rn_to_rcn2=Intermed_matrix_rn_to_rcn2, Intermed_matrix_rcn_to_rn2=Intermed_matrix_rcn_to_rn2)
         print("Network is saved in the folder, next time you can include 'same_network_to_use':True to reuse it")
-      else :
-        return Intermed_matrix_rn_rn2, Intermed_matrix_rn_to_rcn2, Intermed_matrix_rcn_to_rn2
+      return Intermed_matrix_rn_rn2, Intermed_matrix_rn_to_rcn2, Intermed_matrix_rcn_to_rn2
 
 
-  def run_a_trial(self) : 
-    numpy.random.seed()
+  def run_a_trial(self) :
+    if self.specF['seed'] is not None:
+      numpy.random.seed(int(self.specF['seed']))
+      seed(int(self.specF['seed']))  # Brian2's stochastic spike generation
+    else:
+      numpy.random.seed()
     gcPython.enable()
     # --------------------------------- Network parameters ---------------------------------------------------------
     # Setting the simulation timestep
@@ -260,53 +285,146 @@ class FlexibleWM:
     # --------------------------------- Network setting and equations ---------------------------------------------------------
     Intermed_matrix_rn_rn2, Intermed_matrix_rn_to_rcn2, Intermed_matrix_rcn_to_rn2 = self.initialize_weights()
 
-    # Equations
-    eqs_rec = '''
-    dS_rec/dt = -S_rec/RecSynapseTau      :1
-    S_ext : 1
-    G_rec = S_rec + bias + S_ext  :1
-    rate_rec = 0.4*(1+tanh(fI_slope*G_rec-3))/RecSynapseTau     :Hz
-    '''
+    # Synaptic mechanisms. All modes use the original Poisson firing function
+    # and the SAME precomputed weight matrices. Negative weights retain the
+    # original 10 ms kinetics (effective inhibitory drive).
+    synapse_mode = self.specF['synapse_mode']
+    if synapse_mode == 'original':
+      eqs_rec = '''
+      dS_rec/dt = -S_rec/RecSynapseTau : 1
+      S_ext : 1
+      G_rec = S_rec + bias + S_ext : 1
+      rate_rec = 0.4*(1+tanh(fI_slope*G_rec-3))/RecSynapseTau : Hz
+      '''
+      eqs_rcn = '''
+      dS_rnd/dt = -S_rnd/RndSynapseTau : 1
+      S_ext_rnd : 1
+      G_rnd = S_rnd + bias + S_ext_rnd : 1
+      rate_rnd = 0.4*(1+tanh(fI_slope*G_rnd-3))/RndSynapseTau : Hz
+      '''
+      on_pre_sensory = 'S_rec_post += w'
+      on_pre_random = 'S_rnd_post += w'
+      synapse_model = 'w : 1'
+    else:
+      tau_fast = self.specF['tau_fast'] * second
+      tau_slow = self.specF['tau_slow'] * second
+      tau_rise_fast = self.specF['tau_rise_fast'] * second
+      tau_rise_slow = self.specF['tau_rise_slow'] * second
+      tau_inh = RecSynapseTau
+      if synapse_mode == 'gating' and self.specF['tau_rise_fast'] < 2*self.specF['clock']/1000:
+        raise ValueError('For gating mode use tau_rise_fast >= 2*clock; clock is in ms and tau_rise_fast is in seconds. The 0.05 ms rise in Wang requires a much finer simulation clock.')
+      slow_fraction = self.specF['slow_fraction']
+      exc_gain = self.specF['exc_gain']
+      synapse_model = '''
+      w : 1
+      w_pos = (w + abs(w))/2 : 1
+      w_neg = (w - abs(w))/2 : 1
+      '''
 
-    eqs_rcn = '''
-    dS_rnd/dt = -S_rnd/RndSynapseTau      :1
-    S_ext_rnd : 1
-    G_rnd = S_rnd + bias + S_ext_rnd  :1 
-    rate_rnd = 0.4*(1+tanh(fI_slope*G_rnd-3))/RndSynapseTau  :Hz
-    '''
+      if synapse_mode == 'dual':
+        synaptic_states = '''
+        dS_fast/dt = -S_fast/tau_fast : 1
+        dS_slow/dt = -S_slow/tau_slow : 1
+        dS_inh/dt = -S_inh/tau_inh : 1
+        S_total = S_fast + S_slow + S_inh : 1
+        '''
+        # Match per-spike area for each positive weight to the original 10 ms
+        # exponential. Without this, longer synapses also mean more drive.
+        on_pre_sensory = '''
+        S_fast_post += exc_gain*w_pos*(1-slow_fraction)*RecSynapseTau/tau_fast
+        S_slow_post += exc_gain*w_pos*slow_fraction*RecSynapseTau/tau_slow
+        S_inh_post += w_neg
+        '''
+        on_pre_random = on_pre_sensory
+      else:
+        # Wang-inspired simplified population-level gating. This is NOT
+        # voltage-dependent NMDA and does NOT use separate per-synapse channels.
+        gating_alpha = self.specF['gating_alpha'] / second
+        gating_max = self.specF['gating_max']
+        # Small-signal matching of spike-response area to the original model:
+        # integral(gating_max*S_k) dt = w * mixing_fraction * RecSynapseTau
+        gating_gain_fast = (self.specF['RecSynapseTau'] /
+            (self.specF['gating_alpha']*self.specF['tau_rise_fast']*
+             self.specF['tau_fast']*self.specF['gating_max']))
+        gating_gain_slow = (self.specF['RecSynapseTau'] /
+            (self.specF['gating_alpha']*self.specF['tau_rise_slow']*
+             self.specF['tau_slow']*self.specF['gating_max']))
+        synaptic_states = '''
+        dX_fast/dt = -X_fast/tau_rise_fast : 1
+        dX_slow/dt = -X_slow/tau_rise_slow : 1
+        dS_fast/dt = gating_alpha*X_fast*(1-S_fast) - S_fast/tau_fast : 1
+        dS_slow/dt = gating_alpha*X_slow*(1-S_slow) - S_slow/tau_slow : 1
+        dS_inh/dt = -S_inh/tau_inh : 1
+        S_total = gating_max*(S_fast+S_slow) + S_inh : 1
+        '''
+        on_pre_sensory = '''
+        X_fast_post += exc_gain*w_pos*(1-slow_fraction)*gating_gain_fast
+        X_slow_post += exc_gain*w_pos*slow_fraction*gating_gain_slow
+        S_inh_post += w_neg
+        '''
+        on_pre_random = on_pre_sensory
 
+      eqs_rec = synaptic_states + '''
+      S_ext : 1
+      G_rec = S_total + bias + S_ext : 1
+      rate_rec = 0.4*(1+tanh(fI_slope*G_rec-3))/RecSynapseTau : Hz
+      '''
+      eqs_rcn = synaptic_states + '''
+      S_ext_rnd : 1
+      G_rnd = S_total + bias + S_ext_rnd : 1
+      rate_rnd = 0.4*(1+tanh(fI_slope*G_rnd-3))/RndSynapseTau : Hz
+      '''
 
-    # Creation of the network
-    Recurrent_Pools = NeuronGroup(self.specF['N_sensory']*self.specF['N_sensory_pools'], eqs_rec, threshold='rand()<rate_rec*dt')
-    Recurrent_Pools.S_rec = 'InitSynapseRange*rand()'   # What this does is initialise each neuron with a different uniform random value between 0 and InitSynapseRange
+    Recurrent_Pools = NeuronGroup(
+        self.specF['N_sensory']*self.specF['N_sensory_pools'],
+        eqs_rec, threshold='rand()<rate_rec*dt')
+    RCN_pool = NeuronGroup(self.specF['N_random'], eqs_rcn,
+                           threshold='rand()<rate_rnd*dt')
 
-    RCN_pool = NeuronGroup(self.specF['N_random'], eqs_rcn, threshold='rand()<rate_rnd*dt')
-    RCN_pool.S_rnd = 'InitSynapseRange*rand()'
+    if synapse_mode == 'original':
+      Recurrent_Pools.S_rec = 'InitSynapseRange*rand()'
+      RCN_pool.S_rnd = 'InitSynapseRange*rand()'
+    else:
+      # Start the modified components at zero; spontaneous spiking and
+      # stimulus input initialize activity during the trial.
+      Recurrent_Pools.S_fast = 0
+      Recurrent_Pools.S_slow = 0
+      Recurrent_Pools.S_inh = 'InitSynapseRange*rand()'
+      RCN_pool.S_fast = 0
+      RCN_pool.S_slow = 0
+      RCN_pool.S_inh = 'InitSynapseRange*rand()'
+      if synapse_mode == 'gating':
+        Recurrent_Pools.X_fast = 0
+        Recurrent_Pools.X_slow = 0
+        RCN_pool.X_fast = 0
+        RCN_pool.X_slow = 0
 
-    # Building the recurrent connections within pools
-    Rec_RN_RN = Synapses(Recurrent_Pools, Recurrent_Pools, model='w : 1', on_pre='S_rec+=w')  # Defining the synaptic model, w is the synapse-specific weight
-    Rec_RN_RN.connect()  # connect all to all
-
+    Rec_RN_RN = Synapses(Recurrent_Pools, Recurrent_Pools,
+                         model=synapse_model, on_pre=on_pre_sensory)
+    Rec_RN_RN.connect()
     Rec_RN_RN.w = Intermed_matrix_rn_rn2
 
-    if self.specF['with_random_network'] :
-      # Building the symmetric recurrent connections from RN to RCN and from RCN to RN 
-      Rec_RCN_RN = Synapses(RCN_pool, Recurrent_Pools, model='w : 1', on_pre='S_rec+=w')
-      Rec_RCN_RN.connect()  # connect all to all
-
+    if self.specF['with_random_network']:
+      Rec_RCN_RN = Synapses(RCN_pool, Recurrent_Pools,
+                            model=synapse_model, on_pre=on_pre_sensory)
+      Rec_RCN_RN.connect()
       Rec_RCN_RN.w = Intermed_matrix_rcn_to_rn2
-
-      Rec_RN_RCN = Synapses(Recurrent_Pools, RCN_pool, model='w : 1', on_pre='S_rnd+=w')
-      Rec_RN_RCN.connect()   # connect all to all
-
+      Rec_RN_RCN = Synapses(Recurrent_Pools, RCN_pool,
+                            model=synapse_model, on_pre=on_pre_random)
+      Rec_RN_RCN.connect()
       Rec_RN_RCN.w = Intermed_matrix_rn_to_rcn2
 
     R_rn = StateMonitor(Recurrent_Pools, 'rate_rec', record=True, dt=self.specF['window_save_data']*second)
 
-    if self.specF['plot_raster'] :
-      S_rn = SpikeMonitor(Recurrent_Pools)
-      if self.specF['with_random_network'] :
-        S_rcn = SpikeMonitor(RCN_pool)
+    # ML decoding needs this even when raster figures are disabled.
+    S_rn = SpikeMonitor(Recurrent_Pools)
+    if self.specF['plot_raster'] and self.specF['with_random_network']:
+      S_rcn = SpikeMonitor(RCN_pool)
+
+    if self.specF['record_population_rates']:
+      Pop_sensory = PopulationRateMonitor(Recurrent_Pools)
+      if self.specF['with_random_network']:
+        Pop_control = PopulationRateMonitor(RCN_pool)
 
     
     # STORE THE NETWORK, in case we run a large number of simulations with the same network
@@ -331,7 +449,12 @@ class FlexibleWM:
       print("---------- Initialisation of trial "+str(index_simulation)+' ----------')
       restore('initialized') # restore the initial network, in case trial number is > 1
     
-      numpy.random.seed()
+      if self.specF['seed'] is not None:
+        trial_seed = int(self.specF['seed']) + 100000 + index_simulation
+        numpy.random.seed(trial_seed)
+        seed(trial_seed)
+      else:
+        numpy.random.seed()
 
       # --------------------------------- Inputs ---------------------------------------------------------
       #Input vector into sensory network
@@ -387,6 +510,17 @@ class FlexibleWM:
 
       if self.specF['plot_raster'] :
         print("Plot of a raster into the folder ..")
+        if synapse_mode == "original":
+          label = "Original FWMM | tau = 10 ms"
+        else:
+          label = (
+              f"Dual Timescales{" w/ Gating" if synapse_mode == "gating" else "" }\n"
+              f"tau_fast = {self.specF['tau_fast']*1000:.1f} ms | "
+              f"tau_slow = {self.specF['tau_slow']*1000:.1f} ms | "
+              f"p = {self.specF['slow_fraction']:.2f} | "
+              f"gain = {self.specF['exc_gain']:.2f}"
+              )
+        label += f"\nLoad = {load} | Trial {index_simulation}"
         if self.specF['with_random_network'] :
           figure()
           subplot(211)
@@ -397,6 +531,8 @@ class FlexibleWM:
           for index_sn in range(self.specF['N_sensory_pools']+1) :
             plot(numpy.arange(0,self.specF['simtime']+self.specF['window_save_data']/2.,self.specF['window_save_data']),index_sn*self.specF['N_sensory']*numpy.ones(int(round(self.specF['simtime']/self.specF['window_save_data']))+1),color='b', linewidth=0.5)
           ylabel('Sensory neurons')
+          gcf().suptitle(label, fontsize=10)
+          gcf().tight_layout(rect=(0, 0, 1, 0.88))
           savefig(self.specF['path_to_save']+'rasterplot_trial'+str(index_simulation)+'.png')
           close()
         else :
@@ -405,6 +541,8 @@ class FlexibleWM:
           for index_sn in range(self.specF['N_sensory_pools']+1) :
             plot(numpy.arange(0,self.specF['simtime']+self.specF['window_save_data']/2.,self.specF['window_save_data']),index_sn*self.specF['N_sensory']*numpy.ones(int(round(self.specF['simtime']/self.specF['window_save_data']))+1),color='b', linewidth=0.5)
           ylabel('Sensory neurons')
+          gcf().suptitle(label, fontsize=10)
+          gcf().tight_layout(rect=(0, 0, 1, 0.88))
           savefig(self.specF['path_to_save']+'rasterplot_trial'+str(index_simulation)+'.png')
           close()
 
@@ -435,7 +573,7 @@ class FlexibleWM:
       psth_rn = self.compute_psth_for_mldecoding(time_matrix,S_rn.i,End_of_delay,self.specF['decode_spikes_timestep'])[:,int(round(End_of_delay/self.specF['decode_spikes_timestep']))-1]
       for index_pool in range(self.specF['N_sensory_pools']) :
         Results_ml_spikes[index_simulation,index_pool] = self.ml_decode(psth_rn[index_pool*self.specF['N_sensory']:(index_pool+1)*self.specF['N_sensory']],Matrix_tuning)
-        if numpy.isnan(InputCenter[index_pool])==False : # or index_pool in Matrix_pools_receiving_inputs
+        if index_pool in Matrix_pools_receiving_inputs:
           Drift_from_ml_spikes[index_simulation,index_pool] = self.compute_drift(Results_ml_spikes[index_simulation,index_pool],InputCenter[index_pool])
 
       print('Initial inputs were (nan means no initial input into this SN)')
@@ -467,14 +605,20 @@ class FlexibleWM:
 
       Matrix_all_results[index_simulation,:] = numpy.asarray([proba_maintained,proba_spurious])
 
-    # saving  
-    numpy.savez_compressed(self.specF['path_sim'], Matrix_all_results=Matrix_all_results,Matrix_abs_all=Matrix_abs_all, Matrix_angle_all=Matrix_angle_all, Results_ml_spikes=Results_ml_spikes, Drift_from_ml_spikes=Drift_from_ml_spikes,Matrix_initial_input = Matrix_initial_input)
+    # Save summary time traces for the first trial for visual comparison.
+    # This uses a 10-ms bin rather than individual spikes (clearer than raster).
+    if self.specF['record_population_rates']:
+      numpy.savez_compressed(
+          self.specF['path_to_save']+'population_rates.npz',
+          t=numpy.asarray(Pop_sensory.t/second),
+          sensory_rate=numpy.asarray(Pop_sensory.rate/Hz),
+          control_rate=(numpy.asarray(Pop_control.rate/Hz)
+             if self.specF['with_random_network'] else numpy.array([])),
+          synapse_mode=synapse_mode)
+
+    numpy.savez_compressed(self.specF['path_sim'], Matrix_all_results=Matrix_all_results,Matrix_abs_all=Matrix_abs_all, Matrix_angle_all=Matrix_angle_all, Results_ml_spikes=Results_ml_spikes, Drift_from_ml_spikes=Drift_from_ml_spikes,Matrix_initial_input = Matrix_initial_input, synapse_mode=synapse_mode, slow_fraction=self.specF['slow_fraction'], tau_fast=self.specF['tau_fast'], tau_slow=self.specF['tau_slow'], exc_gain=self.specF['exc_gain'], seed=(-1 if self.specF['seed'] is None else self.specF['seed']), memory_load=self.specF['value_of_specific_load'] if self.specF['specific_load'] else -1, simtime=self.specF['simtime'], n_trials=self.specF['Number_of_trials'])
+
     print("All results saved in the folder")
     gcPython.collect()
     
     return 
-
-
-
-
-
