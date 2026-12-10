@@ -1,6 +1,3 @@
-
-    
-  
 """Run FWMM capacity and/or persistence experiments with selectable synaptic modes.
 
 Examples:
@@ -12,8 +9,8 @@ Capacity: vary memory load at fixed total simulation time (`--simtime`).
 Persistence: vary delay after stimulus offset (0.2 s); memory load is 1.
 
 Saved folders match the naming convention expected by plot_experiments.py:
-    MODE_load_N/
-    persist_MODE_delay_NNNms/
+    PREFIX_load_N/
+    persist_PREFIX_delay_NNNms/
 
 The same seed is used across modes for a given run. This doesn't guarantee
 identical spike draws after dynamics diverge.
@@ -54,15 +51,18 @@ def main():
     parser.add_argument('--tau-fast', type=float, default=0.002, help='Fast decay in seconds')
     parser.add_argument('--tau-slow', type=float, default=0.080, help='Slow decay in seconds')
     parser.add_argument('--exc-gain', type=float, default=1.0, help='Scale positive synaptic drive')
+    parser.add_argument('--tau-rise-fast', type=float, default=0.0005, help='Gating fast rise time in seconds')
+    parser.add_argument('--tau-rise-slow', type=float, default=0.002, help='Gating slow rise time in seconds')
+    parser.add_argument('--gating-alpha', type=float, default=1000.0, help='Gating opening rate in inverse seconds')
+    parser.add_argument('--gating-max', type=float, default=25.0, help='Gating output scale')
     parser.add_argument('--simtime', type=float, default=1.1,
                         help='Total simulation time in seconds for capacity')
     parser.add_argument('--raster', action='store_true', help='Save spike raster plots')
     parser.add_argument('--name-prefix', default=None,
-                        help='Optional capacity folder name prefix; default is MODE. '
-                             'Custom names are not automatically discovered by plot_experiments.py.')
+                        help='Folder prefix for both experiments; default is MODE.')
     args = parser.parse_args()
 
-    if args.exc_gain <= 0 or args.tau_fast <= 0 or args.tau_slow <= 0:
+    if any(x <= 0 for x in (args.exc_gain, args.tau_fast, args.tau_slow, args.tau_rise_fast, args.tau_rise_slow, args.gating_alpha, args.gating_max)):
         parser.error('--exc-gain, --tau-fast and --tau-slow must be positive')
     if not 0 <= args.slow_fraction <= 1:
         parser.error('--slow-fraction must be between 0 and 1')
@@ -79,6 +79,10 @@ def main():
         'tau_fast': args.tau_fast,
         'tau_slow': args.tau_slow,
         'exc_gain': args.exc_gain,
+        'tau_rise_fast': args.tau_rise_fast,
+        'tau_rise_slow': args.tau_rise_slow,
+        'gating_alpha': args.gating_alpha,
+        'gating_max': args.gating_max,
         'Number_of_trials': args.trials,
         'seed': args.seed,
         'plot_raster': args.raster,
@@ -101,7 +105,7 @@ def main():
         for delay in args.delays:
             # Round to milliseconds to match plot_experiments.py naming.
             delay_ms = round(delay * 1000)
-            name = f'persist_{args.mode}_delay_{delay_ms}ms'
+            name = f'persist_{args.name_prefix or args.mode}_delay_{delay_ms}ms'
             print(f'\n=== PERSISTENCE: {name} ({args.trials} trials) ===', flush=True)
             FlexibleWM({
                 **common,
@@ -114,4 +118,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
