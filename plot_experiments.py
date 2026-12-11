@@ -124,6 +124,14 @@ def plot_memory(args, series, kind):
         second = 'correct_items' if kind == 'capacity' else 'correct_fraction'
         for ax, field in zip(axes, (first, second, 'active_ml_error_deg')):
             ax.plot(x, [r[field] for r in points], 'o-', label=label)
+        for ax, label in zip(axes, ("A", "B", "C")):
+            ax.text(
+                -0.10, 1.08, label,
+                transform=ax.transAxes,
+                fontsize=12,
+                fontweight="bold",
+                va="top",
+            )
 
     axes[0].set_title('FWMM maintenance')
     axes[1].set_title(f'Correct feature (±{args.tolerance_deg:g}°)')
